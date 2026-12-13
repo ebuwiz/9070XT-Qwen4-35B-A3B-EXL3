@@ -2580,6 +2580,14 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
         size_t i = start_pos;
         size_t cp_idx = 0;
 
+        // Prefill progress hook for server-side per-second [PERF] logging (no-op when unset).
+        const size_t prefill_total = full_len - start_pos;
+        auto report_prefill = [&]() {
+            if (opts.on_prefill_progress) {
+                opts.on_prefill_progress(std::min(prefill_total, i - start_pos), prefill_total);
+            }
+        };
+
         int32_t chunk_t2[kMaxPrefillM];
         int32_t chunk_t1[kMaxPrefillM];
         int32_t chunk_t0[kMaxPrefillM];
@@ -2607,6 +2615,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     prefill_token_nohead(t2, t1, t0, pos++, opts.use_hip_graph);
                     mtp_sync_after_main(pos - 1, 1, compute_stream_, 0);
                     ++i;
+                    report_prefill();
                 }
                 if (hit_cp && i == cps[cp_idx].pos) {
                     prefix_cache_.save_snapshot(cache_exec_ids.data(), i, d_recurrent_slab_,
@@ -2668,6 +2677,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     pos += chunk_m;
                     i += static_cast<size_t>(chunk_m);
                     last_batch_m = chunk_m;
+                    report_prefill();
                 }
 
                 while (seg_end - i >= 2) {
@@ -2698,6 +2708,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                     pos += step_m;
                     i += static_cast<size_t>(step_m);
                     last_batch_m = step_m;
+                    report_prefill();
                 }
 
                 while (i < seg_end) {
@@ -2720,6 +2731,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                         last_batch_m = 1;
                     }
                     ++i;
+                    report_prefill();
                 }
 
                 if (hit_cp && i == cps[cp_idx].pos) {
@@ -2742,6 +2754,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
             }
         }
         res.prefilled_tokens = exec_ids.size() - start_pos;
+        report_prefill();  // Final (processed == total) report -> triggers the "prefill done" line
 
         if (use_pc) {
             prefix_cache_.save_snapshot(cache_exec_ids.data(), cache_exec_ids.size(), d_recurrent_slab_,

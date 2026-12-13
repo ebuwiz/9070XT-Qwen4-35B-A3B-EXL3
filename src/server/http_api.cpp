@@ -772,9 +772,40 @@ public:
         endpoint_ = endpoint;
         prompt_tokens_ = prompt_tokens;
         tokens_ = 0;
-        next_report_s_ = 1.0;
+        next_prefill_report_s_ = 1.0;
+        next_decode_report_s_ = 1.0;
+        prefill_done_logged_ = false;
         first_tok_done_ = false;
         t_start_ = std::chrono::steady_clock::now();
+    }
+
+    // Prefill (prompt reading) progress: one line per second with % and tok/s,
+    // plus a "prefill done" summary when processed reaches total. Separate report
+    // cadence from decode so a long prefill never starves the decode lines.
+    void on_prefill(size_t processed, size_t total) {
+        if (total == 0) return;
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start_).count();
+        if (processed >= total) {
+            if (!prefill_done_logged_) {
+                prefill_done_logged_ = true;
+                const double rate = elapsed > 0.0 ? static_cast<double>(total) / elapsed : 0.0;
+                std::printf("[PERF] req=%llu %s prefill done: %zu tok in %.2f s (%.0f tok/s)\n",
+                            static_cast<unsigned long long>(id_), endpoint_.c_str(), total,
+                            elapsed, rate);
+                std::fflush(stdout);
+            }
+            return;
+        }
+        if (elapsed >= next_prefill_report_s_) {
+            const double rate = elapsed > 0.0 ? static_cast<double>(processed) / elapsed : 0.0;
+            const double pct = 100.0 * static_cast<double>(processed) / static_cast<double>(total);
+            std::printf("[PERF] req=%llu %s prefill: %zu/%zu tok (%.1f%%) @ %.0f tok/s (elapsed %.1f s)\n",
+                        static_cast<unsigned long long>(id_), endpoint_.c_str(), processed, total,
+                        pct, rate, elapsed);
+            std::fflush(stdout);
+            next_prefill_report_s_ += 1.0;
+        }
     }
 
     void on_token() {
@@ -785,12 +816,12 @@ public:
         }
         ++tokens_;
         const double elapsed = std::chrono::duration<double>(now - t_first_).count();
-        if (elapsed >= next_report_s_ && tokens_ >= 4) {
+        if (elapsed >= next_decode_report_s_ && tokens_ >= 4) {
             std::printf("[PERF] req=%llu %s decode: %zu tok @ %.1f tok/s (elapsed %.1f s)\n",
                         static_cast<unsigned long long>(id_), endpoint_.c_str(), tokens_,
                         static_cast<double>(tokens_) / elapsed, elapsed);
             std::fflush(stdout);
-            next_report_s_ += 1.0;
+            next_decode_report_s_ += 1.0;
         }
     }
 
@@ -824,7 +855,9 @@ private:
     std::string endpoint_{};
     size_t prompt_tokens_ = 0;
     size_t tokens_ = 0;
-    double next_report_s_ = 1.0;
+    double next_prefill_report_s_ = 1.0;
+    double next_decode_report_s_ = 1.0;
+    bool prefill_done_logged_ = false;
     bool first_tok_done_ = false;
     std::chrono::steady_clock::time_point t_start_{};
     std::chrono::steady_clock::time_point t_first_{};
@@ -2585,6 +2618,7 @@ void HttpApiServer::handle_connection(int cli) {
 
                     GenPerfLog perf;
                     perf.start("chat", prompt_ids.size());
+                    gopts.on_prefill_progress = [&](size_t p, size_t t) { perf.on_prefill(p, t); };
                     gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t tok_id) {
                         perf.on_token();
                         if (!stream_ok || stop_triggered) return;
@@ -2623,6 +2657,7 @@ void HttpApiServer::handle_connection(int cli) {
                 } else {
                     GenPerfLog perf;
                     perf.start("chat", prompt_ids.size());
+                    gopts.on_prefill_progress = [&](size_t p, size_t t) { perf.on_prefill(p, t); };
                     gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t) { perf.on_token(); });
                     perf.finish(gres);
                 }
@@ -3465,6 +3500,7 @@ void HttpApiServer::handle_connection(int cli) {
 
                     GenPerfLog perf;
                     perf.start("responses", prompt_ids.size());
+                    gopts.on_prefill_progress = [&](size_t p, size_t t) { perf.on_prefill(p, t); };
                     gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t tok_id) {
                         perf.on_token();
                         if (!stream_ok) return;
@@ -3485,6 +3521,7 @@ void HttpApiServer::handle_connection(int cli) {
                 } else {
                     GenPerfLog perf;
                     perf.start("responses", prompt_ids.size());
+                    gopts.on_prefill_progress = [&](size_t p, size_t t) { perf.on_prefill(p, t); };
                     gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t) { perf.on_token(); });
                     perf.finish(gres);
                 }
@@ -4804,6 +4841,7 @@ void HttpApiServer::handle_connection(int cli) {
 
                     GenPerfLog perf;
                     perf.start("messages", prompt_ids.size());
+                    gopts.on_prefill_progress = [&](size_t p, size_t t) { perf.on_prefill(p, t); };
                     gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t tok_id) {
                         perf.on_token();
                         if (!stream_ok || stop_triggered) return;
@@ -4837,6 +4875,7 @@ void HttpApiServer::handle_connection(int cli) {
                 } else {
                     GenPerfLog perf;
                     perf.start("messages", prompt_ids.size());
+                    gopts.on_prefill_progress = [&](size_t p, size_t t) { perf.on_prefill(p, t); };
                     gres = engine_.generate_with_stats(prompt_ids, gopts, [&](int32_t) { perf.on_token(); });
                     perf.finish(gres);
                 }

@@ -141,6 +141,9 @@ struct GenerateOptions {
     std::vector<size_t> checkpoint_positions;  // Semantic boundaries (system prompt / turns)
     std::vector<VisualEmbedSpan> visual_spans; // Pre-encoded ViT embedding spans for visual tokens
     std::function<bool()> should_abort;        // Optional cooperative abort predicate
+    // Optional prefill progress callback: (processed, total) prompt tokens committed so far.
+    // Called after each prefill chunk and once when prefill completes (processed == total).
+    std::function<void(size_t, size_t)> on_prefill_progress;
 };
 
 struct GenerateResult {
