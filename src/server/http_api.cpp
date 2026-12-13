@@ -742,6 +742,25 @@ void parse_sampling_fields(const JsonValue& body, SamplingParams& sp) {
     }
 }
 
+// Anti-degeneration guard for tool-calling requests: the EXL3-quantized model can fall into
+// repetition loops inside <tool_call> blocks when sampling has no repetition suppression, which
+// leaves the output parser without a well-formed tool call (raw markup streamed as text).
+// Only parameters the client did NOT set explicitly are touched, so user-specified sampling
+// is always respected.
+void apply_tool_call_guard(SamplingParams& sp, const JsonValue& body) {
+    const JsonValue* tv = body.find("tools");
+    if (!tv || !tv->is_array() || tv->as_array().empty()) return;
+
+    if (!body.find("repetition_penalty") && sp.repetition_penalty <= 1.0f) {
+        sp.repetition_penalty = 1.05f;   // mild anti-loop pressure for structured tool markup
+    }
+    if (!body.find("presence_penalty") && sp.temperature <= 0.0f) {
+        // Greedy decoding (temperature=0) is the most loop-prone regime: parse_sampling_fields
+        // zeroes presence_penalty in that case, so restore a small penalty for tool calls.
+        sp.presence_penalty = 0.5f;
+    }
+}
+
 void parse_thinking_object(const JsonValue& tv,
                            std::string& raw_effort,
                            int& enable_thinking_tri,
@@ -2297,6 +2316,7 @@ void HttpApiServer::handle_connection(int cli) {
             SamplingParams sampling = default_sampling_for_mode(
                 is_chat && (final_effort != "off"), req_seed);
             parse_sampling_fields(body, sampling);
+            apply_tool_call_guard(sampling, body);
 
             // 1. CPU-side tokenization (unlocked)
             std::vector<int32_t> prompt_ids;
@@ -2940,6 +2960,7 @@ void HttpApiServer::handle_connection(int cli) {
                 (req_seq_.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
             SamplingParams sampling = default_sampling_for_mode(final_effort != "off", req_seed);
             parse_sampling_fields(body, sampling);
+            apply_tool_call_guard(sampling, body);
 
             // Convert history + input items into ChatMessages (decoding images unlocked)
             std::vector<ConversationItem> combined_items = std::move(history_items);
@@ -4168,6 +4189,7 @@ void HttpApiServer::handle_connection(int cli) {
                 (req_seq_.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
             SamplingParams sampling = default_sampling_for_mode(final_effort != "off", req_seed);
             parse_sampling_fields(body, sampling);
+            apply_tool_call_guard(sampling, body);
 
             std::vector<ToolDefinition> tools;
             if (const JsonValue* tv = body.find("tools"); tv && tv->is_array()) {
