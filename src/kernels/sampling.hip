@@ -174,14 +174,24 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
 }
 
 __device__ __forceinline__ float adjust_logit(
-    float v, uint8_t seen, float presence_penalty, float repetition_penalty)
+    float v, uint8_t seen_count, float presence_penalty, float frequency_penalty,
+    float repetition_penalty)
 {
-    if (!seen) return v;
+    if (seen_count == 0u) return v;
     if (repetition_penalty != 1.0f && repetition_penalty > 0.0f) {
         v = (v > 0.0f) ? (v / repetition_penalty) : (v * repetition_penalty);
     }
     if (presence_penalty != 0.0f) {
         v -= presence_penalty;
+    }
+    if (frequency_penalty != 0.0f) {
+        // Count-scaled penalty (OpenAI "frequency_penalty"): the seen mask now stores
+        // occurrence counts, so pressure grows with each re-emission. This is the only
+        // mechanism that breaks semantic-drift degeneration (endless synonym/word-salad
+        // lists), which a constant presence penalty cannot. The count is saturated to
+        // keep very long generations from penalizing structural tokens into oblivion.
+        const float cnt = static_cast<float>(seen_count < 40u ? seen_count : 40u);
+        v -= frequency_penalty * cnt;
     }
     return v;
 }
@@ -198,7 +208,10 @@ __device__ __forceinline__ float rng_uniform01(uint64_t seed, uint64_t salt) {
 __global__ __launch_bounds__(32)
 void sampling_mark_seen_kernel(uint8_t* __restrict__ seen_mask, int32_t token_id, int vocab_size) {
     if (threadIdx.x == 0 && token_id >= 0 && token_id < vocab_size) {
-        seen_mask[token_id] = 1u;
+        // Saturating increment: the mask value is the occurrence count used by the
+        // frequency penalty (0 / != 0 still works everywhere as a "seen" boolean).
+        const uint8_t prev = seen_mask[token_id];
+        if (prev < 255u) seen_mask[token_id] = static_cast<uint8_t>(prev + 1u);
     }
 }
 
@@ -217,7 +230,10 @@ void sampling_mark_seen_batch_kernel(
     else if (tid == 2) tok = t2;
     else if (tid == 3) tok = t3;
     if (tok >= 0 && tok < vocab_size) {
-        seen_mask[tok] = 1u;
+        // Saturating increment (see sampling_mark_seen_kernel). Duplicate tokens within
+        // one batch may race and undercount by 1 — harmless for penalty semantics.
+        const uint8_t prev = seen_mask[tok];
+        if (prev < 255u) seen_mask[tok] = static_cast<uint8_t>(prev + 1u);
     }
 }
 
@@ -233,25 +249,29 @@ struct ExtraCand4 {
     int cnt;
 };
 
-__device__ __forceinline__ bool is_token_seen(
+__device__ __forceinline__ uint8_t token_seen_count(
     int32_t tok_id, const uint8_t* seen_mask, ExtraCand4 ec)
 {
-    if (seen_mask != nullptr && seen_mask[tok_id] != 0u) return true;
-    if (ec.cnt > 0 && tok_id == ec.c0) return true;
-    if (ec.cnt > 1 && tok_id == ec.c1) return true;
-    if (ec.cnt > 2 && tok_id == ec.c2) return true;
-    if (ec.cnt > 3 && tok_id == ec.c3) return true;
-    return false;
+    if (seen_mask != nullptr && seen_mask[tok_id] != 0u) return seen_mask[tok_id];
+    // Transient per-row draft candidates count as a single occurrence.
+    if (ec.cnt > 0 && tok_id == ec.c0) return 1;
+    if (ec.cnt > 1 && tok_id == ec.c1) return 1;
+    if (ec.cnt > 2 && tok_id == ec.c2) return 1;
+    if (ec.cnt > 3 && tok_id == ec.c3) return 1;
+    return 0;
 }
 
 __device__ __forceinline__ float eval_logit(
     const __half* logits, int i, const uint8_t* seen_mask,
     ExtraCand4 ec,
-    bool use_pen, float pres_pen, float rep_pen, int32_t suppress_tok)
+    bool use_pen, float pres_pen, float freq_pen, float rep_pen, int32_t suppress_tok)
 {
     float v = (i == suppress_tok) ? -65504.0f : __half2float(logits[i]);
-    if (use_pen && is_token_seen(i, seen_mask, ec)) {
-        v = adjust_logit(v, 1u, pres_pen, rep_pen);
+    if (use_pen) {
+        const uint8_t seen_cnt = token_seen_count(i, seen_mask, ec);
+        if (seen_cnt != 0u) {
+            v = adjust_logit(v, seen_cnt, pres_pen, freq_pen, rep_pen);
+        }
     }
     return v;
 }
@@ -513,7 +533,8 @@ __device__ __forceinline__ int block_build_cand_dist(
         meta.cand_tokens[0], meta.cand_tokens[1], meta.cand_tokens[2], meta.cand_tokens[3], extra_cnt
     };
     const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
-                         (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
+                         (meta.presence_penalty != 0.0f || meta.frequency_penalty != 0.0f ||
+                          meta.repetition_penalty != 1.0f);
 
     __shared__ int s_valid_n;
 
@@ -523,8 +544,8 @@ __device__ __forceinline__ int block_build_cand_dist(
         int32_t best_i = INT32_MAX;
         for (int i = tid; i < vocab_size; i += kThreads) {
             float v = eval_logit(logits, i, seen_mask, ec,
-                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
-                                 meta.suppress_token);
+                                 use_pen, meta.presence_penalty, meta.frequency_penalty,
+                                 meta.repetition_penalty, meta.suppress_token);
             if (v > best_v) {
                 best_v = v;
                 best_i = i;
@@ -570,8 +591,8 @@ __device__ __forceinline__ int block_build_cand_dist(
         const uint32_t pmask  = s_pmask;
         for (int i = tid; i < vocab_size; i += kThreads) {
             float v = eval_logit(logits, i, seen_mask, ec,
-                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
-                                 meta.suppress_token);
+                                 use_pen, meta.presence_penalty, meta.frequency_penalty,
+                                 meta.repetition_penalty, meta.suppress_token);
             const uint32_t key = float_to_ordered_u32(v);
             if ((key & pmask) == prefix) {
                 atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
@@ -600,8 +621,8 @@ __device__ __forceinline__ int block_build_cand_dist(
 
     for (int i = tid; i < vocab_size; i += kThreads) {
         float v = eval_logit(logits, i, seen_mask, ec,
-                             use_pen, meta.presence_penalty, meta.repetition_penalty,
-                             meta.suppress_token);
+                             use_pen, meta.presence_penalty, meta.frequency_penalty,
+                             meta.repetition_penalty, meta.suppress_token);
         const uint32_t key = float_to_ordered_u32(v);
         if (key > thresh) {
             uint32_t pos = atomicAdd(&s_out_cnt, 1u);
@@ -618,8 +639,8 @@ __device__ __forceinline__ int block_build_cand_dist(
         const uint32_t need = static_cast<uint32_t>(k_sel) - gt_cnt;
         for (int i = tid; i < vocab_size; i += kThreads) {
             float v = eval_logit(logits, i, seen_mask, ec,
-                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
-                                 meta.suppress_token);
+                                 use_pen, meta.presence_penalty, meta.frequency_penalty,
+                                 meta.repetition_penalty, meta.suppress_token);
             const uint32_t key = float_to_ordered_u32(v);
             if (key == thresh) {
                 uint32_t slot = atomicAdd(&s_eq_cnt, 1u);
@@ -659,7 +680,8 @@ void topk_stage1_devmeta_kernel(
         meta.cand_tokens[0], meta.cand_tokens[1], meta.cand_tokens[2], meta.cand_tokens[3], extra_cnt
     };
     const bool use_pen = (seen_mask != nullptr || extra_cnt > 0) &&
-                         (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
+                         (meta.presence_penalty != 0.0f || meta.frequency_penalty != 0.0f ||
+                          meta.repetition_penalty != 1.0f);
 
     const int chunk = (vocab_size + kSampleStageBlocks - 1) / kSampleStageBlocks;
     const int start = b * chunk;
@@ -672,8 +694,8 @@ void topk_stage1_devmeta_kernel(
         int32_t best_i = INT32_MAX;
         for (int idx = start + tid; idx < end; idx += kS1Threads) {
             float v = eval_logit(logits, idx, seen_mask, ec,
-                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
-                                 meta.suppress_token);
+                                 use_pen, meta.presence_penalty, meta.frequency_penalty,
+                                 meta.repetition_penalty, meta.suppress_token);
             if (v > best_v) {
                 best_v = v;
                 best_i = idx;
@@ -701,8 +723,8 @@ void topk_stage1_devmeta_kernel(
         const int idx = start + tid + c * kS1Threads;
         if (idx < end) {
             float v = eval_logit(logits, idx, seen_mask, ec,
-                                 use_pen, meta.presence_penalty, meta.repetition_penalty,
-                                 meta.suppress_token);
+                                 use_pen, meta.presence_penalty, meta.frequency_penalty,
+                                 meta.repetition_penalty, meta.suppress_token);
             rv[c] = v;
             ri[c] = idx;
             rk[c] = float_to_ordered_u32(v);
@@ -1156,7 +1178,8 @@ void sample_logits_fp16(
     hipStream_t stream)
 {
     const bool use_pen = (d_seen_mask != nullptr) &&
-                         (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
+                         (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f ||
+                          params.repetition_penalty != 1.0f);
     if (params.temperature <= 0.0f && !use_pen) {
         argmax_fp16(d_logits, vocab_size, d_out_token, d_block_vals, d_block_ids, stream);
         return;
@@ -1167,6 +1190,7 @@ void sample_logits_fp16(
     meta.top_k = params.top_k;
     meta.min_p = params.min_p;
     meta.presence_penalty = params.presence_penalty;
+    meta.frequency_penalty = params.frequency_penalty;
     meta.repetition_penalty = params.repetition_penalty;
     meta.seed = params.seed;
     meta.rng_salt = step_rng_salt;

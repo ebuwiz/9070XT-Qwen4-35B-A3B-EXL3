@@ -12,6 +12,7 @@ struct SamplingParams {
     int top_k = 0;                    // <= 0 => disabled (or capped at 64 in fast GPU sampler)
     float min_p = 0.0f;               // relative min probability threshold
     float presence_penalty = 0.0f;    // OpenAI/Qwen4 presence penalty (subtracted if token appeared)
+    float frequency_penalty = 0.0f;   // OpenAI frequency penalty (subtracted scaled by occurrence count)
     float repetition_penalty = 1.0f;  // HF repetition penalty (> 1.0 penalizes seen tokens)
     uint64_t seed = 42ULL;            // deterministic RNG seed per request
 };
@@ -23,6 +24,7 @@ struct alignas(16) SamplingStepMeta {
     int32_t top_k = 0;
     float min_p = 0.0f;
     float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
     uint64_t seed = 42ULL;
     uint64_t rng_salt = 0ULL;

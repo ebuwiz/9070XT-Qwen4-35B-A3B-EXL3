@@ -1091,6 +1091,7 @@ void Qwen4DecodeEngine::stage_sampling_meta(
         meta.top_k              = sampling->top_k;
         meta.min_p              = sampling->min_p;
         meta.presence_penalty   = sampling->presence_penalty;
+        meta.frequency_penalty  = sampling->frequency_penalty;
         meta.repetition_penalty = sampling->repetition_penalty;
         meta.seed               = sampling->seed;
     } else {
@@ -1099,12 +1100,14 @@ void Qwen4DecodeEngine::stage_sampling_meta(
         meta.top_k              = 0;
         meta.min_p              = 0.0f;
         meta.presence_penalty   = 0.0f;
+        meta.frequency_penalty  = 0.0f;
         meta.repetition_penalty = 1.0f;
         meta.seed               = 42ULL;
     }
     meta.rng_salt = rng_salt;
     meta.suppress_token = suppress_tok;
-    const bool has_pen = (meta.presence_penalty != 0.0f || meta.repetition_penalty != 1.0f);
+    const bool has_pen = (meta.presence_penalty != 0.0f || meta.frequency_penalty != 0.0f ||
+                          meta.repetition_penalty != 1.0f);
     meta.greedy_only = (meta.temperature <= 0.0f && !has_pen && suppress_tok < 0) ? 1 : 0;
     const int n_cand = std::min(4, std::max(0, num_cand_tokens));
     meta.num_cand_tokens = n_cand;
@@ -2313,6 +2316,7 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
     auto t_start = std::chrono::steady_clock::now();
 
     const bool use_pen = (opts.sampling.presence_penalty != 0.0f) ||
+                         (opts.sampling.frequency_penalty != 0.0f) ||
                          (opts.sampling.repetition_penalty != 1.0f);
     const bool is_deterministic = (opts.sampling.temperature <= 0.0f) && !use_pen;
     // Mutable sampling copy: the degeneration circuit-breaker may escalate the
@@ -2802,6 +2806,14 @@ GenerateResult Qwen4DecodeEngine::generate_with_stats(
                 }
             }
             eff_sampling.repetition_penalty = std::min(eff_sampling.repetition_penalty * 1.3f, 2.0f);
+            // Also engage/escalate the count-scaled frequency penalty: semantic-drift
+            // degeneration (synonym-salad lists) is only breakable by count-based pressure.
+            if (eff_sampling.frequency_penalty <= 0.0f) {
+                eff_sampling.frequency_penalty = 0.2f;
+            } else {
+                eff_sampling.frequency_penalty =
+                    std::min(eff_sampling.frequency_penalty * 1.3f, 1.5f);
+            }
             if (samp_ptr == nullptr) samp_ptr = &eff_sampling;
         }
     };

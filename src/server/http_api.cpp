@@ -735,6 +735,9 @@ void parse_sampling_fields(const JsonValue& body, SamplingParams& sp) {
     if (const JsonValue* v = body.find("presence_penalty"); v && v->is_number()) {
         sp.presence_penalty = static_cast<float>(std::clamp(v->as_double(), -2.0, 4.0));
     }
+    if (const JsonValue* v = body.find("frequency_penalty"); v && v->is_number()) {
+        sp.frequency_penalty = static_cast<float>(std::clamp(v->as_double(), -2.0, 4.0));
+    }
     if (const JsonValue* v = body.find("repetition_penalty"); v && v->is_number()) {
         sp.repetition_penalty = static_cast<float>(std::clamp(v->as_double(), 0.5, 4.0));
     }
@@ -753,7 +756,14 @@ void apply_tool_call_guard(SamplingParams& sp, const JsonValue& body) {
     if (!tv || !tv->is_array() || tv->as_array().empty()) return;
 
     if (!body.find("repetition_penalty") && sp.repetition_penalty <= 1.0f) {
-        sp.repetition_penalty = 1.05f;   // mild anti-loop pressure for structured tool markup
+        sp.repetition_penalty = 1.10f;   // anti-loop pressure for structured tool markup
+    }
+    if (!body.find("frequency_penalty") && sp.frequency_penalty <= 0.0f) {
+        // Count-scaled penalty: the only mechanism that breaks the semantic-drift
+        // degeneration (endless synonym/word-salad lists, space-injected paths)
+        // observed on long structured outputs. Binary presence penalties and the
+        // periodic LoopBreaker cannot catch drift that never forms an exact cycle.
+        sp.frequency_penalty = 0.30f;
     }
     if (!body.find("presence_penalty") && sp.temperature <= 0.0f) {
         // Greedy decoding (temperature=0) is the most loop-prone regime: parse_sampling_fields
@@ -2740,6 +2750,7 @@ void HttpApiServer::handle_connection(int cli) {
 
             const char* finish_reason = "stop";
             if (!tool_calls.empty()) finish_reason = "tool_calls";
+            else if (gres.degenerate_loop) finish_reason = "length";
             else if (!stopped_by_seq && static_cast<int>(gres.tokens.size()) >= gopts.max_new_tokens) {
                 finish_reason = "length";
             }
@@ -3190,8 +3201,10 @@ void HttpApiServer::handle_connection(int cli) {
             GenerateResult gres;
             bool stream_ok = true;
             bool headers_sent = false;
+            bool stop_triggered = false;
             gopts.should_abort = [&]() -> bool {
-                return !stream_ok || !running_.load(std::memory_order_relaxed) || is_client_disconnected(cli);
+                return stop_triggered || !stream_ok || !running_.load(std::memory_order_relaxed) ||
+                       is_client_disconnected(cli);
             };
 
             auto build_response_envelope = [&](const std::string& status_str,
@@ -3510,7 +3523,9 @@ void HttpApiServer::handle_connection(int cli) {
                         std::string piece = tokenizer_.is_loaded()
                             ? tokenizer_.decode({tok_id}, /*skip_special_tokens=*/true)
                             : ("tok" + std::to_string(tok_id) + " ");
-                        (void)parser.feed(piece, cbs);
+                        if (!parser.feed(piece, cbs)) {
+                            stop_triggered = true;
+                        }
                     });
                     perf.finish(gres);
                     if (stream_ok) {
@@ -4947,6 +4962,7 @@ void HttpApiServer::handle_connection(int cli) {
             const char* stop_reason = "end_turn";
             if (!tool_calls.empty()) stop_reason = "tool_use";
             else if (stopped_by_seq) stop_reason = "stop_sequence";
+            else if (gres.degenerate_loop) stop_reason = "max_tokens";
             else if (static_cast<int>(gres.tokens.size()) >= gopts.max_new_tokens) stop_reason = "max_tokens";
 
             const size_t reasoning_toks = estimate_reasoning_tokens(tokenizer_, reasoning_text, gres.tokens.size());

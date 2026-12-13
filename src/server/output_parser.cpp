@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iterator>
 
 namespace qwen4 {
 
@@ -83,6 +84,42 @@ bool equals_ci(std::string_view a, std::string_view b) noexcept {
         }
     }
     return true;
+}
+
+// Foreign tool-dialect contamination markers.
+// Qwen4 tool calls are only ever emitted as
+//   <tool_call><function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>
+// When the sampler degenerates on long structured outputs it leaks fragments of
+// other agent dialects (DSML / antml wrappers, <function_name>, fullwidth
+// variants) into the stream. In content state those fragments are never
+// legitimate, so we truncate at the first one and stop instead of streaming
+// pages of corrupt markup that also corrupts the client's own parsing.
+constexpr std::string_view kContamMarkerContent[] = {
+    "<function=", "<parameter=", "<function_calls", "<function_name",
+    "<function ", "<parameter ", "<｜", "<／", "<antml:", "</antml:", "＜",
+};
+// Inside an unterminated <tool_call> block, "<function="/"<parameter=" ARE the
+// native format, so only unambiguously foreign dialects are checked there.
+constexpr std::string_view kContamMarkerToolBlock[] = {
+    "<｜", "<／", "<function_calls", "<function_name", "<function ",
+    "<antml:", "</antml:", "＜",
+};
+
+// Earliest marker occurrence within sv; sets out_marker to the matched marker.
+size_t find_contamination(std::string_view sv, const std::string_view* markers,
+                          size_t n_markers, std::string_view& out_marker) noexcept {
+    size_t best = std::string_view::npos;
+    out_marker = {};
+    for (size_t i = 0; i < n_markers; ++i) {
+        const size_t p = sv.find(markers[i]);
+        if (p != std::string_view::npos &&
+            (best == std::string_view::npos || p < best ||
+             (p == best && markers[i].size() > out_marker.size()))) {
+            best = p;
+            out_marker = markers[i];
+        }
+    }
+    return best;
 }
 
 }  // namespace
@@ -452,6 +489,34 @@ void Qwen4OutputParser::drain(bool finishing, OutputCallbacks& callbacks) {
             size_t think_rel = sv.find("<think>");
             size_t tc_rel = sv.find("<tool_call>");
 
+            // Contamination guard (tool requests only): foreign tool-dialect markup
+            // in content is never legitimate -> emit the text before it, then stop
+            // generation cleanly. Only the region that will actually be emitted as
+            // text (before any state-transition tag) is scanned, so legitimate tool
+            // blocks later in the buffer are never false-flagged.
+            if (!cfg_.tools.empty()) {
+                size_t region_end = sv.size();
+                if (think_rel != std::string_view::npos) {
+                    region_end = std::min(region_end, think_rel);
+                }
+                if (tc_rel != std::string_view::npos) {
+                    region_end = std::min(region_end, tc_rel);
+                }
+                std::string_view hit;
+                const size_t c_pos = find_contamination(
+                    sv.substr(0, region_end), kContamMarkerContent,
+                    std::size(kContamMarkerContent), hit);
+                if (c_pos != std::string_view::npos) {
+                    if (c_pos > 0) {
+                        emit_text(sv.substr(0, c_pos), callbacks);
+                    }
+                    pos += c_pos;
+                    stopped_ = true;
+                    finished_ = true;
+                    matched_stop_sequence_ = std::string(hit);
+                    break;
+                }
+            }
             if (think_rel != std::string_view::npos &&
                 (tc_rel == std::string_view::npos || think_rel < tc_rel)) {
                 if (think_rel > 0) {
@@ -475,6 +540,13 @@ void Qwen4OutputParser::drain(bool finishing, OutputCallbacks& callbacks) {
             if (!finishing) {
                 tag_hold = std::max(suffix_prefix_overlap(sv, "<think>"),
                                     suffix_prefix_overlap(sv, "<tool_call>"));
+                if (!cfg_.tools.empty()) {
+                    // Hold back partial foreign-marker prefixes so chunk boundaries
+                    // can never split a contamination marker into unmatchable pieces.
+                    for (const std::string_view m : kContamMarkerContent) {
+                        tag_hold = std::max(tag_hold, suffix_prefix_overlap(sv, m));
+                    }
+                }
             }
             const size_t emit_len = sv.size() - tag_hold;
             if (emit_len > 0) {
@@ -490,6 +562,19 @@ void Qwen4OutputParser::drain(bool finishing, OutputCallbacks& callbacks) {
             if (close_rel != std::string_view::npos) {
                 tool_call_buf_.append(sv.substr(0, close_rel));
                 pos += close_rel + 12;
+                std::string_view hit;
+                if (!cfg_.tools.empty() &&
+                    find_contamination(tool_call_buf_, kContamMarkerToolBlock,
+                                       std::size(kContamMarkerToolBlock), hit) !=
+                        std::string_view::npos) {
+                    // Foreign dialect inside the block: not a valid Qwen4 call.
+                    // Discard the garbage and stop instead of emitting it as text.
+                    tool_call_buf_.clear();
+                    stopped_ = true;
+                    finished_ = true;
+                    matched_stop_sequence_ = std::string(hit);
+                    break;
+                }
                 if (!try_parse_and_emit_tool_call(tool_call_buf_, callbacks)) {
                     emit_text("<tool_call>" + tool_call_buf_ + "</tool_call>", callbacks);
                 }
@@ -503,6 +588,17 @@ void Qwen4OutputParser::drain(bool finishing, OutputCallbacks& callbacks) {
             if (take_len > 0) {
                 tool_call_buf_.append(sv.substr(0, take_len));
                 pos += take_len;
+            }
+            std::string_view hit2;
+            if (!cfg_.tools.empty() &&
+                find_contamination(tool_call_buf_, kContamMarkerToolBlock,
+                                   std::size(kContamMarkerToolBlock), hit2) !=
+                    std::string_view::npos) {
+                tool_call_buf_.clear();
+                stopped_ = true;
+                finished_ = true;
+                matched_stop_sequence_ = std::string(hit2);
+                break;
             }
             if (finishing && !tool_call_buf_.empty()) {
                 if (!try_parse_and_emit_tool_call(tool_call_buf_, callbacks)) {
@@ -551,7 +647,9 @@ bool Qwen4OutputParser::feed(std::string_view chunk, OutputCallbacks& callbacks)
     }
 
     drain(/*finishing=*/false, callbacks);
-    return true;
+    // False also signals the contamination guard (foreign tool-dialect markup):
+    // callers wire this to generation abort via should_abort.
+    return !stopped_;
 }
 
 void Qwen4OutputParser::finish(OutputCallbacks& callbacks) {

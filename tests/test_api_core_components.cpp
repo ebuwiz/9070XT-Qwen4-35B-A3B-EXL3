@@ -604,6 +604,83 @@ bool test_output_parser() {
         CHECK(got_t == "Answer STOP_");
     }
 
+    // 6. Foreign tool-dialect contamination (DSML/antml/fullwidth garbage) is
+    //    truncated and stops generation — and only when tools are configured.
+    {
+        ParserConfig cfg;
+        cfg.tools = {search_tool};
+
+        // a) Garbage after a well-formed call: call survives, garbage never streams
+        const std::string s =
+            "Listing now."
+            "<tool_call>\n<function=search>\n<parameter=query>\nrocm\n</parameter>\n</function>\n</tool_call>"
+            "<｜DSML|invoke <function_name>run<／ ＤＳＭＬ：tool_call＞ ＜ｂａＮＡ＿ｃｏＢＪｅＣＴ>";
+        auto res = Qwen4OutputParser::parse_batch(s, cfg);
+        CHECK(res.tool_calls.size() == 1);
+        if (res.tool_calls.size() == 1) {
+            CHECK(res.tool_calls[0].name == "search");
+        }
+        CHECK(res.text == "Listing now.");
+        CHECK(res.stopped);
+        CHECK(res.matched_stop_sequence == "<｜");
+
+        // b) Streaming: feed() returns false exactly at the contamination point
+        Qwen4OutputParser p(cfg);
+        OutputCallbacks cbs;
+        std::string got_t;
+        std::vector<ParsedToolCall> got_tc;
+        cbs.on_text_delta = [&](std::string_view sv) { got_t.append(sv); };
+        cbs.on_tool_call = [&](const ParsedToolCall& tc) { got_tc.push_back(tc); };
+        bool cont = true;
+        for (size_t i = 0; i < s.size() && cont; i += 3) {
+            cont = p.feed(std::string_view(s).substr(i, 3), cbs);
+        }
+        CHECK(!cont);
+        CHECK(p.stopped());
+        CHECK(got_t == "Listing now.");
+        CHECK(got_tc.size() == 1);
+        p.finish(cbs);  // no-op after contamination stop
+
+        // c) Foreign dialect INSIDE an unterminated block IS flagged and discarded
+        //    the raw garbage block is never streamed back as text.
+        const std::string s2 =
+            "<tool_call>\n<function=search>\n<parameter=query>\n<function_calls> nested?";
+        Qwen4OutputParser p2(cfg);
+        std::string got_t2;
+        OutputCallbacks cbs2;
+        cbs2.on_text_delta = [&](std::string_view sv) { got_t2.append(sv); };
+        const bool cont2 = p2.feed(s2, cbs2);
+        // "<function_calls" IS in the foreign table -> guard fires, block discarded
+        CHECK(!cont2);
+        CHECK(p2.stopped());
+        CHECK(got_t2.empty());
+        CHECK(p2.tool_calls().empty());
+
+        // c2) Native <function=...> markup inside an unterminated block is the
+        //     valid Qwen4 format and must NOT trigger the guard
+        const std::string s2n =
+            "<tool_call>\n<function=search>\n<parameter=query>\nrocm";
+        Qwen4OutputParser p2n(cfg);
+        OutputCallbacks cbs2n;
+        std::string got_t2n;
+        cbs2n.on_text_delta = [&](std::string_view sv) { got_t2n.append(sv); };
+        CHECK(p2n.feed(s2n, cbs2n));  // unterminated native block: held back, no stop
+        CHECK(!p2n.stopped());
+        CHECK(got_t2n.empty());
+
+        // d) No tools configured -> guard disabled (general chat may discuss such markup)
+        ParserConfig cfg_nt;
+        const std::string s3 = "Talking about <function_calls> in XML prose is fine.";
+        Qwen4OutputParser p3(cfg_nt);
+        std::string got_t3;
+        OutputCallbacks cbs3;
+        cbs3.on_text_delta = [&](std::string_view sv) { got_t3.append(sv); };
+        CHECK(p3.feed(s3, cbs3));
+        p3.finish(cbs3);
+        CHECK(!p3.stopped());
+        CHECK(got_t3 == s3);
+    }
+
     std::printf("[TEST_OUTPUT_PARSER] %s\n", (g_failures == before_fail) ? "PASS" : "FAIL");
     return g_failures == before_fail;
 }

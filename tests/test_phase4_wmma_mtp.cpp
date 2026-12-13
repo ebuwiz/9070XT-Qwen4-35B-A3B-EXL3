@@ -537,9 +537,9 @@ bool test_devmeta_and_spec_verify() {
     HIP_CHECK(hipMemcpy(d_seen, h_seen.data(), V, hipMemcpyHostToDevice));
 
     SamplingParams configs[3];
-    configs[0] = SamplingParams{0.0f, 1.0f, 0, 0.0f, 1.5f, 1.0f, 777ULL};
-    configs[1] = SamplingParams{1.0f, 0.95f, 20, 0.0f, 0.0f, 1.0f, 777ULL};
-    configs[2] = SamplingParams{0.7f, 0.80f, 20, 0.0f, 1.5f, 1.0f, 777ULL};
+    configs[0] = SamplingParams{0.0f, 1.0f, 0, 0.0f, 1.5f, 0.0f, 1.0f, 777ULL};
+    configs[1] = SamplingParams{1.0f, 0.95f, 20, 0.0f, 0.0f, 0.0f, 1.0f, 777ULL};
+    configs[2] = SamplingParams{0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f, 777ULL};
 
     bool parity_ok = true;
     for (int ci = 0; ci < 3; ++ci) {
