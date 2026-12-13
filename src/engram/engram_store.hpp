@@ -21,6 +21,10 @@ struct EngramConfig {
     size_t lru_cache_bytes = 8ULL << 30;        // 8 GiB Zipfian S3-FIFO cache on 22 GiB RAM host
     int uring_queue_depth = 256;                // Deep NVMe queue depth for M=256 chunked prefill
     bool use_o_direct = true;
+    // RAM-resident mode (64 GiB DDR5 hosts): mmap the FULL 40.96 GB engram table into host RAM
+    // at init (MAP_POPULATE) and serve every gather directly from RAM — zero NVMe reads, zero
+    // cache misses. Auto-falls back to the tiered NVMe + S3-FIFO path if RAM is insufficient.
+    bool ram_resident = false;
 
     // Exact Qwen4MoeTextNGramEmbedding mode (16 heads x 128 BF16 concatenated -> 2048 FP16,
     // reading 4 KiB-aligned pages from flat [total_rows, 128] BF16 engram.bin with zero SSD writes).
@@ -215,6 +219,9 @@ public:
     // Wait for the CPU worker to finish submitting the async DMA (before hipStreamWaitEvent).
     void wait_prefetch_submitted();
 
+    // True when the full table was mmap'd into host RAM (zero NVMe reads at runtime).
+    bool ram_resident_active() const { return ram_resident_; }
+
     EngramStats stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
 
@@ -237,6 +244,12 @@ private:
     size_t out_vec_bytes_ = 4096;    // output FP16 vector size (embed_dim * 2 = 4096 B)
 
     UringBatchReader reader_;
+
+    // RAM-resident table (full mmap of engram.bin) — active when cfg_.ram_resident succeeds.
+    // All gather paths read rows directly from this buffer; no S3-FIFO, no io_uring.
+    uint8_t* ram_table_ = nullptr;
+    size_t ram_table_bytes_ = 0;
+    bool ram_resident_ = false;
 
     // Pre-allocated 4 KiB-aligned S3-FIFO slab + zero-malloc open-addressing hash map
     size_t cache_capacity_rows_ = 0;

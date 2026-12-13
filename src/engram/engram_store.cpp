@@ -6,11 +6,14 @@
 #include <immintrin.h>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -283,6 +286,11 @@ TieredEngramStore::~TieredEngramStore() {
 
     if (pinned_out_) (void)hipHostFree(pinned_out_);
     if (cache_slab_) std::free(cache_slab_);
+    if (ram_table_) {
+        munmap(ram_table_, ram_table_bytes_);
+        ram_table_ = nullptr;
+        ram_table_bytes_ = 0;
+    }
 }
 
 void TieredEngramStore::init(
@@ -304,11 +312,80 @@ void TieredEngramStore::init(
         std::free(cache_slab_);
         cache_slab_ = nullptr;
     }
+    if (ram_table_) {
+        munmap(ram_table_, ram_table_bytes_);
+        ram_table_ = nullptr;
+        ram_table_bytes_ = 0;
+    }
+    ram_resident_ = false;
 
     cfg_ = cfg;
     total_rows_ = total_rows;
     out_vec_bytes_ = static_cast<size_t>(cfg_.embed_dim) * sizeof(uint16_t);  // 4096 B
     row_bytes_ = cfg_.qwen4_concat_mode ? 4096u : out_vec_bytes_;             // Always 4 KiB NVMe page!
+
+    // ---- RAM-resident mode (64 GiB DDR5 hosts): pin the FULL table in RAM via mmap ----
+    // One-time MAP_POPULATE fault-in at startup; every later gather is a pure RAM read
+    // (zero NVMe I/O, zero S3-FIFO misses). Falls back to tiered NVMe if RAM is short.
+    if (cfg_.ram_resident && cfg_.qwen4_concat_mode) {
+        const size_t entry_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t);  // 256 B
+        const size_t table_bytes = static_cast<size_t>(total_rows_) * entry_bytes;
+        struct sysinfo si{};
+        const uint64_t mem_total = (sysinfo(&si) == 0)
+            ? static_cast<uint64_t>(si.mem_total) * si.mem_unit : 0;
+        // Keep a 12 GiB margin for the engine runtime, pinned embed/vision copies, OS, and page tables.
+        const bool enough_ram = (mem_total >= table_bytes + (12ULL << 30));
+        if (enough_ram) {
+            std::printf("[ENGRAM] RAM-resident: mapping %.2f GB table into host RAM (MAP_POPULATE, one-time)... \n",
+                        static_cast<double>(table_bytes) / 1e9);
+            std::fflush(stdout);
+            const int fd = ::open(packed_engram_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                struct stat st{};
+                const bool size_ok = (fstat(fd, &st) == 0) &&
+                                     (static_cast<size_t>(st.st_size) >= table_bytes);
+                if (size_ok) {
+                    void* p = mmap(nullptr, table_bytes, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+                    ::close(fd);
+                    if (p != MAP_FAILED) {
+                        ram_table_ = static_cast<uint8_t*>(p);
+                        ram_table_bytes_ = table_bytes;
+                        ram_resident_ = true;
+                    }
+                } else {
+                    ::close(fd);
+                }
+            }
+        }
+        if (ram_resident_) {
+            std::printf("[ENGRAM] RAM-resident mode ACTIVE: %llu rows pinned in host RAM — zero NVMe reads at runtime\n",
+                        static_cast<unsigned long long>(total_rows_));
+        } else {
+            std::printf("[ENGRAM] WARNING: ram_resident requested but unavailable (%.2f GB table vs %.2f GB host RAM) -> NVMe + S3-FIFO tiering fallback\n",
+                        static_cast<double>(table_bytes) / 1e9, static_cast<double>(mem_total) / 1e9);
+        }
+    }
+
+    if (ram_resident_) {
+        // Minimal setup: no S3-FIFO slab, no key maps, no io_uring reader — gathers hit ram_table_ directly.
+        scratch_rows_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+        scratch_ptrs_.resize(static_cast<size_t>(kMaxBatchM) * kMaxHeads);
+        scratch_counts_.resize(static_cast<size_t>(kMaxBatchM));
+
+        job_t2_.resize(static_cast<size_t>(kMaxBatchM));
+        job_t1_.resize(static_cast<size_t>(kMaxBatchM));
+        job_t0_.resize(static_cast<size_t>(kMaxBatchM));
+
+        HIP_CHECK(hipHostMalloc(&pinned_out_, static_cast<size_t>(kMaxBatchM) * out_vec_bytes_,
+                                hipHostMallocDefault));
+
+        stats_ = {};
+        stop_ = false;
+        has_job_ = false;
+        job_done_ = true;
+        worker_ = std::thread(&TieredEngramStore::worker_loop, this);
+        return;
+    }
 
     reader_.open(packed_engram_path, cfg_.uring_queue_depth, cfg_.use_o_direct);
 
@@ -594,6 +671,24 @@ void TieredEngramStore::sum_rows_avx2_f16c(
 
 void TieredEngramStore::gather_rows_to_host(const uint64_t* row_ids, int count, __half* dst_fp16) {
     wait_prefetch_submitted();
+
+    if (ram_resident_) {
+        // 100% RAM-resident: point directly at the mmap'd table, zero NVMe reads.
+        const size_t entry_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t);
+        const uint16_t* row_ptrs[kMaxHeads];
+        for (int i = 0; i < count; ++i) {
+            ++stats_.lookups;
+            ++stats_.cache_hits;
+            row_ptrs[i] = reinterpret_cast<const uint16_t*>(ram_table_ + row_ids[i] * entry_bytes);
+        }
+        if (cfg_.qwen4_concat_mode) {
+            concat_heads_avx2_f16c(row_ptrs, count, dst_fp16);
+        } else {
+            sum_rows_avx2_f16c(row_ptrs, count, dst_fp16);
+        }
+        return;
+    }
+
     const uint16_t* row_ptrs[kMaxHeads];
     UringBatchReader::ReadReq miss_reqs[kMaxHeads];
     int n_miss = 0;
@@ -647,6 +742,10 @@ void TieredEngramStore::populate_batch_slots(
     const int32_t* tok_m2, const int32_t* tok_m1, const int32_t* tok_cur,
     int M, bool count_in_stats, bool record_ptrs)
 {
+    // RAM-resident mode never allocates S3-FIFO slots or issues NVMe reads
+    // (gather_batch_to_host_impl uses the direct-pointer path instead).
+    if (ram_resident_) return;
+
     int n_miss = 0;
 
     if (++cur_epoch_ == 0) {
@@ -707,6 +806,36 @@ void TieredEngramStore::gather_batch_to_host_impl(
     int M, __half* dst_fp16)
 {
     M = std::min(M, kMaxBatchM);
+
+    if (ram_resident_) {
+        // Direct RAM table access: hash n-grams, point at the mmap'd row, concat/sum.
+        const size_t entry_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t);
+        uint64_t n_entries = 0;
+        for (int m = 0; m < M; ++m) {
+            uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+            const uint16_t** ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+            int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
+            hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
+            for (int i = 0; i < cnt_m; ++i) {
+                ptrs_m[i] = reinterpret_cast<const uint16_t*>(ram_table_ + rows_m[i] * entry_bytes);
+            }
+            n_entries += static_cast<uint64_t>(cnt_m);
+            if (dst_fp16 != nullptr) {
+                __half* out = dst_fp16 + static_cast<size_t>(m) * cfg_.embed_dim;
+                if (cfg_.qwen4_concat_mode) {
+                    concat_heads_avx2_f16c(ptrs_m, cnt_m, out);
+                } else {
+                    sum_rows_avx2_f16c(ptrs_m, cnt_m, out);
+                }
+            }
+        }
+        if (dst_fp16 != nullptr) {
+            stats_.lookups += n_entries;
+            stats_.cache_hits += n_entries;  // 100% resident: every row is a RAM hit
+        }
+        return;
+    }
+
     // A batch pins every referenced page until its reads and gathers finish.
     // Bound each epoch by the worst-case distinct page count even for tiny
     // caches. Keep a single contiguous host output and one DMA for all rows.
@@ -743,6 +872,35 @@ bool TieredEngramStore::try_stage_cached_batch(
 {
     if (M <= 0 || M > kMaxBatchM) return false;
     wait_prefetch_submitted();
+
+    if (ram_resident_) {
+        // 100% RAM-resident: skip the S3-FIFO probe entirely, gather straight from the mmap'd table.
+        const size_t entry_bytes = static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t);
+        uint64_t n_entries = 0;
+        for (int m = 0; m < M; ++m) {
+            uint64_t* rows_m = scratch_rows_.data() + static_cast<size_t>(m) * kMaxHeads;
+            const uint16_t** ptrs_m = scratch_ptrs_.data() + static_cast<size_t>(m) * kMaxHeads;
+            int& cnt_m = scratch_counts_[static_cast<size_t>(m)];
+            hash_ngrams(tok_m2[m], tok_m1[m], tok_cur[m], rows_m, cnt_m);
+            for (int i = 0; i < cnt_m; ++i) {
+                ptrs_m[i] = reinterpret_cast<const uint16_t*>(ram_table_ + rows_m[i] * entry_bytes);
+            }
+            n_entries += static_cast<uint64_t>(cnt_m);
+            if (cfg_.qwen4_concat_mode) {
+                concat_heads_avx2_f16c(ptrs_m, cnt_m,
+                                       pinned_out_ + static_cast<size_t>(m) * cfg_.embed_dim);
+            } else {
+                sum_rows_avx2_f16c(ptrs_m, cnt_m,
+                                   pinned_out_ + static_cast<size_t>(m) * cfg_.embed_dim);
+            }
+        }
+        stats_.lookups += n_entries;
+        stats_.cache_hits += n_entries;
+        ++stats_.inline_fast_batches;
+        HIP_CHECK(hipMemcpyAsync(d_gpu_dst, pinned_out_, static_cast<size_t>(M) * out_vec_bytes_,
+                                 hipMemcpyHostToDevice, compute_stream));
+        return true;
+    }
 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))
@@ -817,6 +975,9 @@ bool TieredEngramStore::try_stage_cached_batch(
 void TieredEngramStore::prewarm_sequence(const int32_t* tokens, size_t len, bool count_in_stats) {
     if (!tokens || len == 0) return;
     wait_prefetch_submitted();
+
+    // RAM-resident mode: every row is already in host memory — nothing to prewarm.
+    if (ram_resident_) return;
 
     const size_t entry_bytes = cfg_.qwen4_concat_mode
         ? (static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t))

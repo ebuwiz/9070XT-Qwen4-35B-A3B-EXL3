@@ -1232,6 +1232,9 @@ void Qwen4DecodeEngine::load_from_checkpoint(
     if (total_engram_rows > 0) {
         EngramConfig ecfg;
         ecfg.lru_cache_bytes = 8ULL << 30;
+        // 64 GiB DDR5 host: pin the full 40.96 GB table in host RAM (zero NVMe reads at runtime).
+        // TieredEngramStore::init auto-falls back to NVMe + S3-FIFO tiering if RAM is insufficient.
+        ecfg.ram_resident = true;
         ecfg.qwen4_concat_mode = true;
         ecfg.head_dim = 128;
         ecfg.eos_token_id = cfg_.eos_token_id;
@@ -1249,9 +1252,15 @@ void Qwen4DecodeEngine::load_from_checkpoint(
         owned_engram_ = std::make_unique<TieredEngramStore>();
         owned_engram_->init(engram_path, total_engram_rows, ecfg);
         engram_ = owned_engram_.get();
-        std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + 8 GiB S3-FIFO)\n",
-                    static_cast<unsigned long long>(total_engram_rows),
-                    static_cast<double>(total_engram_rows * entry_bytes) / 1e9);
+        if (owned_engram_->ram_resident_active()) {
+            std::printf("[LOADER] Mounted RAM-resident EngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB in host RAM, zero NVMe reads)\n",
+                        static_cast<unsigned long long>(total_engram_rows),
+                        static_cast<double>(total_engram_rows * entry_bytes) / 1e9);
+        } else {
+            std::printf("[LOADER] Mounted TieredEngramStore (Qwen4 exact 16x128 concat): %llu rows (%.2f GB NVMe + 8 GiB S3-FIFO)\n",
+                        static_cast<unsigned long long>(total_engram_rows),
+                        static_cast<double>(total_engram_rows * entry_bytes) / 1e9);
+        }
     }
 
     // 3. Upload all 40 layers into RX 9070 XT VRAM
