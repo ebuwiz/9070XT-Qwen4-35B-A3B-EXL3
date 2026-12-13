@@ -332,7 +332,7 @@ void TieredEngramStore::init(
         const size_t table_bytes = static_cast<size_t>(total_rows_) * entry_bytes;
         struct sysinfo si{};
         const uint64_t mem_total = (sysinfo(&si) == 0)
-            ? static_cast<uint64_t>(si.mem_total) * si.mem_unit : 0;
+            ? static_cast<uint64_t>(si.totalram) * si.mem_unit : 0;
         // Keep a 12 GiB margin for the engine runtime, pinned embed/vision copies, OS, and page tables.
         const bool enough_ram = (mem_total >= table_bytes + (12ULL << 30));
         if (enough_ram) {
