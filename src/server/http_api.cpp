@@ -845,6 +845,9 @@ public:
                         100.0 * static_cast<double>(gres.speculative_accepted) /
                             static_cast<double>(gres.speculative_drafted));
         }
+        if (gres.degenerate_loop) {
+            std::printf(" | [DEGEN] repetition loop detected - stopped early");
+        }
         std::printf("\n");
         std::fflush(stdout);
     }

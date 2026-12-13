@@ -155,6 +155,7 @@ struct GenerateResult {
     size_t speculative_accepted = 0;
     bool effort_spliced = false;
     bool continuation_replayed = false;
+    bool degenerate_loop = false;  // generation stopped early: periodic repetition loop detected
     double ttft_ms = 0.0;
     double decode_ms = 0.0;
     double total_ms = 0.0;

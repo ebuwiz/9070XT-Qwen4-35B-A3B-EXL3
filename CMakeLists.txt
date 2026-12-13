@@ -115,3 +115,8 @@ target_compile_options(test_api_core_components PRIVATE -O3 -march=native -Wall 
 add_executable(test_api_compatibility tests/test_api_compatibility.cpp)
 target_link_libraries(test_api_compatibility PRIVATE qwen4_engine)
 target_compile_options(test_api_compatibility PRIVATE -O3 -march=native -Wall -Wextra)
+
+# Degeneration Loop-Breaker Unit Test (pure CPU — runs without a GPU)
+add_executable(test_loop_breaker tests/test_loop_breaker.cpp)
+target_link_libraries(test_loop_breaker PRIVATE qwen4_engine)
+target_compile_options(test_loop_breaker PRIVATE -O3 -march=native -Wall -Wextra)
